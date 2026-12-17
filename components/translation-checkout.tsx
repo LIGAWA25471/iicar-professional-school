@@ -19,7 +19,7 @@ const LANGUAGES = {
 
 declare global {
   interface Window {
-    PaystackPop: any
+    PaystackPop?: any
   }
 }
 

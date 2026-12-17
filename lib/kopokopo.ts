@@ -106,9 +106,15 @@ export async function getSTKPushStatus(location: string): Promise<{
   reference?: string
   amount?: number
 }> {
+  const requestedUrl = new URL(location)
+  const configuredUrl = new URL(KOPOKOPO_BASE)
+  if (requestedUrl.origin !== configuredUrl.origin || requestedUrl.protocol !== 'https:') {
+    throw new Error('Untrusted KopoKopo payment status URL')
+  }
+
   const token = await getAccessToken()
 
-  const res = await fetch(location, {
+  const res = await fetch(requestedUrl, {
     headers: {
       'Accept':        'application/json',
       'Authorization': `Bearer ${token}`,

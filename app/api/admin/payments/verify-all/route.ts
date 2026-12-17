@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/server'
+import { activatePaidEnrollment } from '@/lib/payments/enrollment'
+import { classifyPaystackTransaction } from '@/lib/payments/provider-validation'
 
 export async function POST(request: NextRequest) {
   try {
@@ -32,7 +34,7 @@ export async function POST(request: NextRequest) {
     // Get all pending payments
     const { data: pendingPayments, error: fetchError } = await adminDb
       .from('payments')
-      .select('id, student_id, program_id, paystack_reference, created_at')
+      .select('id, student_id, program_id, amount_cents, currency, paystack_reference, created_at')
       .eq('status', 'pending')
 
     if (fetchError) {
@@ -102,46 +104,42 @@ export async function POST(request: NextRequest) {
         const verificationData = await verifyResponse.json()
         verified++
 
-        // Check payment status from Paystack
-        const paymentStatus = verificationData.data?.status
+        const transaction = verificationData.data
+        const paymentStatus = transaction?.status
+        const decision = verificationData.status
+          ? classifyPaystackTransaction(transaction, payment.paystack_reference, payment.amount_cents, payment.currency)
+          : 'invalid'
 
-        if (paymentStatus === 'success') {
-          // Update to paid
-          const { error: updateError } = await adminDb
+        if (decision === 'invalid') {
+          results.push({ paymentId: payment.id, status: 'error', reason: 'Paystack reference, amount, or currency did not match' })
+          continue
+        }
+
+        if (decision === 'success') {
+
+          const paidAt = new Date().toISOString()
+          const { data: updatedPayment, error: updateError } = await adminDb
             .from('payments')
-            .update({
-              status: 'paid',
-              paid_at: new Date().toISOString(),
-              updated_at: new Date().toISOString(),
-            })
+            .update({ status: 'paid', paid_at: paidAt, updated_at: paidAt })
             .eq('id', payment.id)
+            .neq('status', 'refunded')
+            .select('id')
+            .maybeSingle()
 
-          if (!updateError) {
-            // Create enrollment if payment is now paid
-            await adminDb.from('enrollments').upsert(
-              {
-                student_id: payment.student_id,
-                program_id: payment.program_id,
-                status: 'active',
-                enrolled_at: new Date().toISOString(),
-              },
-              { onConflict: 'student_id,program_id' }
-            )
-
-            updated++
-            results.push({
-              paymentId: payment.id,
-              status: 'updated_to_paid',
-              paystackStatus: paymentStatus,
-            })
-          } else {
-            results.push({
-              paymentId: payment.id,
-              status: 'error',
-              reason: 'Database update failed',
-            })
+          if (updateError || !updatedPayment) {
+            results.push({ paymentId: payment.id, status: 'error', reason: 'Database update failed' })
+            continue
           }
-        } else if (paymentStatus === 'failed' || paymentStatus === 'cancelled') {
+
+          const enrollment = await activatePaidEnrollment(adminDb, payment.student_id, payment.program_id, paidAt)
+          if (enrollment.error) {
+            results.push({ paymentId: payment.id, status: 'error', reason: 'Enrollment activation failed; retry reconciliation' })
+            continue
+          }
+
+          updated++
+          results.push({ paymentId: payment.id, status: 'updated_to_paid', paystackStatus: paymentStatus })
+        } else if (decision === 'failed') {
           // Update to failed
           const { error: updateError } = await adminDb
             .from('payments')
@@ -150,6 +148,7 @@ export async function POST(request: NextRequest) {
               updated_at: new Date().toISOString(),
             })
             .eq('id', payment.id)
+            .eq('status', 'pending')
 
           if (!updateError) {
             updated++

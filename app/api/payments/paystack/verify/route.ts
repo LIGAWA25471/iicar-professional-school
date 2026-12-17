@@ -1,116 +1,106 @@
 import { NextResponse } from 'next/server'
-import { createAdminClient } from '@/lib/supabase/server'
+import { createClient, createAdminClient } from '@/lib/supabase/server'
+import { activatePaidEnrollment } from '@/lib/payments/enrollment'
+import { classifyPaystackTransaction } from '@/lib/payments/provider-validation'
 
 export async function POST(request: Request) {
   try {
-    const { reference } = await request.json()
+    const supabase = await createClient()
+    const { data: { user } } = await supabase.auth.getUser()
+    if (!user) return NextResponse.json({ status: 'error', message: 'Unauthorized' }, { status: 401 })
 
-    if (!reference) {
-      return NextResponse.json({ error: 'Missing reference' }, { status: 400 })
+    const body = await request.json().catch(() => null)
+    const reference = typeof body?.reference === 'string' ? body.reference.trim() : ''
+    if (!reference || reference.length > 128) {
+      return NextResponse.json({ status: 'error', message: 'Invalid payment reference' }, { status: 400 })
     }
 
     const secretKey = process.env.PAYSTACK_SECRET_KEY
     if (!secretKey) {
-      return NextResponse.json(
-        { error: 'Payment gateway not configured' },
-        { status: 500 }
-      )
+      return NextResponse.json({ status: 'error', message: 'Payment gateway not configured' }, { status: 500 })
     }
 
-    // Verify payment with Paystack
+    const adminDb = createAdminClient()
+    const { data: payment, error: paymentLookupError } = await adminDb
+      .from('payments')
+      .select('id, student_id, program_id, amount_cents, currency, status, paid_at')
+      .eq('paystack_reference', reference)
+      .eq('student_id', user.id)
+      .maybeSingle()
+
+    if (paymentLookupError || !payment) {
+      return NextResponse.json({ status: 'error', message: 'Payment record not found' }, { status: 404 })
+    }
+    if (payment.status === 'refunded') {
+      return NextResponse.json({ status: 'failed', message: 'This payment was refunded' }, { status: 409 })
+    }
+
     const verifyResponse = await fetch(
-      `https://api.paystack.co/transaction/verify/${reference}`,
-      {
-        headers: {
-          Authorization: `Bearer ${secretKey}`,
-        },
-      }
+      `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+      { headers: { Authorization: `Bearer ${secretKey}` }, cache: 'no-store' },
     )
 
     if (!verifyResponse.ok) {
-      console.error('[IICAR] Paystack verification failed:', verifyResponse.status)
-      return NextResponse.json(
-        { status: 'failed', message: 'Payment verification failed' },
-        { status: 400 }
-      )
+      console.error('[IICAR] Paystack verification API returned:', verifyResponse.status)
+      return NextResponse.json({ status: 'error', message: 'Payment verification is temporarily unavailable' }, { status: 502 })
     }
 
     const verificationData = await verifyResponse.json()
+    const transaction = verificationData?.data
+    const decision = verificationData?.status
+      ? classifyPaystackTransaction(
+          transaction,
+          reference,
+          payment.amount_cents,
+          payment.currency ?? 'KES',
+        )
+      : 'invalid'
 
-    if (!verificationData.status || verificationData.data.status !== 'success') {
-      return NextResponse.json({
-        status: 'failed',
-        message: 'Payment was not successful',
-      })
+    if (decision === 'invalid') {
+      console.error('[IICAR] Paystack transaction validation failed for payment:', payment.id)
+      return NextResponse.json({ status: 'error', message: 'Payment could not be validated' }, { status: 409 })
     }
 
-    // Update payment record in database
-    const adminDb = createAdminClient()
-    const { data: payment, error: paymentError } = await adminDb
-      .from('payments')
-      .select('id, student_id, program_id')
-      .eq('paystack_reference', reference)
-      .single()
-
-    if (paymentError || !payment) {
-      console.error('[v0] Payment lookup error:', paymentError)
-      return NextResponse.json(
-        { status: 'failed', message: 'Payment record not found' },
-        { status: 404 }
-      )
+    if (decision === 'failed') {
+      if (payment.status !== 'paid') {
+        const { error: failError } = await adminDb
+          .from('payments')
+          .update({ status: 'failed' })
+          .eq('id', payment.id)
+          .eq('status', 'pending')
+        if (failError) {
+          console.error('[IICAR] Failed to persist unsuccessful payment:', failError.message)
+          return NextResponse.json({ status: 'error', message: 'Could not update payment status' }, { status: 500 })
+        }
+      }
+      return NextResponse.json({ status: 'failed', message: 'Payment was not successful' })
     }
 
-    // Mark payment paid. Enrollment is intentionally upserted below so a
-    // retry also repairs accounts where payment succeeded before enrollment.
-    const { error: updateError } = await adminDb
+    if (decision === 'pending') {
+      return NextResponse.json({ status: 'pending', message: 'Payment is still processing' }, { status: 202 })
+    }
+
+    const confirmedAmount = Number(transaction.amount)
+
+    const paidAt = payment.paid_at ?? new Date().toISOString()
+    const { data: updatedPayment, error: updateError } = await adminDb
       .from('payments')
-      .update({
-        status: 'paid',
-        paid_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      })
+      .update({ status: 'paid', paid_at: paidAt, updated_at: new Date().toISOString() })
       .eq('id', payment.id)
+      .neq('status', 'refunded')
+      .select('id')
+      .maybeSingle()
 
-    if (updateError) {
-      console.error('[IICAR] Payment update error:', updateError)
-      return NextResponse.json(
-        { status: 'error', message: 'Failed to update payment status' },
-        { status: 500 }
-      )
+    if (updateError || !updatedPayment) {
+      console.error('[IICAR] Payment update error:', updateError?.message ?? 'Payment is no longer payable')
+      return NextResponse.json({ status: 'error', message: 'Payment could not be confirmed for enrollment' }, { status: 409 })
     }
 
-    // Create enrollment
-    const { error: enrollmentError } = await adminDb
-      .from('enrollments')
-      .upsert({
-        student_id: payment.student_id,
-        program_id: payment.program_id,
-        status: 'active',
-        enrolled_at: new Date().toISOString(),
-      }, { onConflict: 'student_id,program_id' })
-
-    if (enrollmentError) {
-      console.error('[IICAR] Enrollment creation error:', enrollmentError)
-      return NextResponse.json(
-        { status: 'warning', message: 'Payment successful but enrollment update failed' },
-        { status: 500 }
-      )
+    const enrollment = await activatePaidEnrollment(adminDb, payment.student_id, payment.program_id, paidAt)
+    if (enrollment.error) {
+      console.error('[IICAR] Enrollment activation error after verified payment:', enrollment.error.message)
+      return NextResponse.json({ status: 'error', message: 'Payment confirmed; enrollment is being retried' }, { status: 503 })
     }
-
-    // Create wallet transaction record for audit trail
-    const amountCents = Math.round(verificationData.data.amount)
-    await adminDb
-      .from('wallet_transactions')
-      .insert({
-        student_id: payment.student_id,
-        type: 'credit',
-        amount_cents: amountCents,
-        description: `Program enrollment payment via Paystack (Ref: ${reference})`,
-        reference_type: 'enrollment_payment',
-        reference_id: reference,
-      })
-      .then(() => console.log('[IICAR] Transaction record created'))
-      .catch((err) => console.warn('[IICAR] Transaction record creation warning:', err.message))
 
     return NextResponse.json({
       status: 'success',
@@ -118,15 +108,12 @@ export async function POST(request: Request) {
       data: {
         paymentId: payment.id,
         programId: payment.program_id,
-        amount: verificationData.data.amount / 100,
-        reference: reference,
+        amount: confirmedAmount / 100,
+        reference,
       },
     })
   } catch (error) {
     console.error('[IICAR] Payment verification error:', error)
-    return NextResponse.json(
-      { status: 'error', message: 'Payment verification failed' },
-      { status: 500 }
-    )
+    return NextResponse.json({ status: 'error', message: 'Payment verification failed' }, { status: 500 })
   }
 }

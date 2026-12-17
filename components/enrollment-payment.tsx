@@ -74,7 +74,10 @@ export function EnrollmentPayment({
       if (data.status === 'paid') {
         setPollStatus('paid')
         if (onSuccess) onSuccess()
-        setTimeout(() => router.push(`/dashboard/programs/${programId}`) && router.refresh(), 1500)
+        setTimeout(() => {
+          router.push(`/dashboard/programs/${programId}`)
+          router.refresh()
+        }, 1500)
       } else if (data.status === 'failed') {
         setPollStatus('failed')
       }
