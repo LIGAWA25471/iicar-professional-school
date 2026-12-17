@@ -8,7 +8,7 @@ import { Loader2, Mail, AlertCircle, CheckCircle2 } from 'lucide-react'
 
 declare global {
   interface Window {
-    PaystackPop: any
+    PaystackPop?: any
   }
 }
 
@@ -31,6 +31,7 @@ export function PaystackPayment({
   const [paymentStatus, setPaymentStatus] = useState<'idle' | 'processing' | 'success' | 'verifying'>('idle')
   const [scriptReady, setScriptReady] = useState(false)
   const [verificationTimeout, setVerificationTimeout] = useState(false)
+  const [paymentReference, setPaymentReference] = useState<string | null>(null)
   const [paystackHandler, setPaystackHandler] = useState<any>(null)
 
   // Convert KES amount to USD for display (1 USD = 134 KES)
@@ -107,24 +108,27 @@ export function PaystackPayment({
         throw new Error(data.error || 'Payment initialization failed')
       }
 
+      setPaymentReference(data.reference)
       console.log('[v0] Opening Paystack checkout with reference:', data.reference)
 
       // Open Paystack checkout
+      let verificationStarted = false
       const handler = window.PaystackPop.setup({
         key: data.publicKey,
         email: email,
-        amount: amountInKES * 100, // Paystack expects amount in kobo (cents)
+        amount: data.amountCents, // Minor units returned from the trusted server-side program price
         currency: 'KES',
         ref: data.reference,
         onClose: function () {
           console.log('[v0] Paystack modal closed by user')
-          // Only reset if we're not already verifying
-          if (paymentStatus !== 'verifying') {
+          // Do not let the modal close handler reset the screen after success is being verified.
+          if (!verificationStarted) {
             setPaymentStatus('idle')
             setLoading(false)
           }
         },
         onSuccess: async function (transaction: any) {
+          verificationStarted = true
           console.log('[v0] Paystack transaction successful, verifying payment:', transaction)
           setPaymentStatus('verifying')
           setLoading(true)
@@ -162,13 +166,20 @@ export function PaystackPayment({
             } else {
               clearTimeout(timeoutId)
               console.error('[v0] Payment verification failed:', verifyData.message)
-              setError(verifyData.message || 'Payment verification failed. Please contact support.')
-              setPaymentStatus('processing')
+              setError(verifyData.message || 'Payment verification failed. Please try again.')
+              if (verifyData.status === 'failed') {
+                setVerificationTimeout(false)
+                setPaymentStatus('idle')
+              } else {
+                setVerificationTimeout(true)
+                setPaymentStatus('processing')
+              }
             }
           } catch (err) {
             clearTimeout(timeoutId)
             console.error('[v0] Verification error:', err)
-            setError('Could not verify payment. Please contact support if you were charged.')
+            setError('Could not verify payment yet. Please check again shortly.')
+            setVerificationTimeout(true)
             setPaymentStatus('processing')
           }
         },
@@ -188,6 +199,43 @@ export function PaystackPayment({
       console.error('[v0] Payment error:', err)
       setError(err instanceof Error ? err.message : 'Payment failed')
       setPaymentStatus('idle')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleManualVerify = async () => {
+    if (!paymentReference || loading) return
+    setLoading(true)
+    setError('')
+    try {
+      const response = await fetch('/api/payments/paystack/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reference: paymentReference }),
+      })
+      const result = await response.json()
+      if (result.status === 'success') {
+        setVerificationTimeout(false)
+        setPaymentStatus('success')
+        onSuccess?.()
+        setTimeout(() => {
+          router.push(`/dashboard/programs/${programId}`)
+          router.refresh()
+        }, 1500)
+      } else if (result.status === 'failed') {
+        setVerificationTimeout(false)
+        setPaymentStatus('idle')
+        setError(result.message || 'Payment was not completed. You can try again.')
+      } else {
+        setPaymentStatus('processing')
+        setVerificationTimeout(true)
+        setError(result.message || 'We could not confirm the payment yet. Please check again shortly.')
+      }
+    } catch {
+      setPaymentStatus('processing')
+      setVerificationTimeout(true)
+      setError('We could not confirm the payment yet. Please check again shortly.')
     } finally {
       setLoading(false)
     }
@@ -223,18 +271,16 @@ export function PaystackPayment({
             <div>
               <h3 className="font-semibold text-yellow-900 mb-2">Verifying Your Payment</h3>
               <p className="text-sm text-yellow-800 mb-4">
-                Your payment appears to be processing. If you've completed payment on Paystack, click the button below to verify and continue.
+                Your payment is still being confirmed. We will only activate your enrollment after the provider verifies the payment.
               </p>
               <Button
-                onClick={() => {
-                  setVerificationTimeout(false)
-                  router.push(`/dashboard/programs/${programId}`)
-                  router.refresh()
-                }}
+                onClick={handleManualVerify}
+                disabled={loading}
                 className="bg-yellow-600 hover:bg-yellow-700 text-white"
               >
-                Continue to Program
+                {loading ? 'Checking payment…' : 'Check payment status'}
               </Button>
+              {error && <p className="mt-3 text-sm text-red-700" role="alert">{error}</p>}
             </div>
           </div>
         </div>

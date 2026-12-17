@@ -8,15 +8,11 @@ export async function POST(request: Request) {
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 
-    const { programId, phoneNumber, amount } = await request.json()
+    const { programId, phoneNumber } = await request.json()
 
-    if (!programId || !phoneNumber || !amount) {
+    if (!programId || !phoneNumber) {
       return NextResponse.json({ error: 'Missing required fields' }, { status: 400 })
     }
-
-    // Convert amount from KES (what comes from DB) to ensure proper handling
-    // amount is already in KES from the database
-    const amountInKES = Math.round(Number(amount))
 
     // Normalise phone to E.164 (+254...)
     const digits = String(phoneNumber).replace(/\D/g, '')
@@ -36,8 +32,35 @@ export async function POST(request: Request) {
       )
     }
 
-    // Fetch student profile for name
+    // Derive the charge from the published program, never from browser input.
     const adminDb = createAdminClient()
+    const { data: program, error: programError } = await adminDb
+      .from('programs')
+      .select('id, price_cents, is_published')
+      .eq('id', programId)
+      .single()
+
+    if (programError || !program || !program.is_published) {
+      return NextResponse.json({ error: 'Program not available for enrollment' }, { status: 404 })
+    }
+    if (!Number.isSafeInteger(program.price_cents) || program.price_cents <= 0 || program.price_cents % 100 !== 0) {
+      return NextResponse.json({ error: 'Program does not have a valid payable price' }, { status: 400 })
+    }
+
+    const { data: existingEnrollment } = await adminDb
+      .from('enrollments')
+      .select('status')
+      .eq('student_id', user.id)
+      .eq('program_id', programId)
+      .maybeSingle()
+
+    if (existingEnrollment?.status === 'active' || existingEnrollment?.status === 'completed') {
+      return NextResponse.json({ error: 'You are already enrolled in this program' }, { status: 409 })
+    }
+
+    const amountInKES = program.price_cents / 100
+
+    // Fetch student profile for name
     const { data: profile } = await adminDb
       .from('profiles')
       .select('full_name, phone')
@@ -54,7 +77,7 @@ export async function POST(request: Request) {
       .insert({
         student_id:   user.id,
         program_id:   programId,
-        amount_cents: Math.round(amountInKES * 100),
+amount_cents:   program.price_cents,
         currency:     'KES',
         status:       'pending',
         phone_number: e164,
